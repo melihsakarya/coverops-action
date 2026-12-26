@@ -133,9 +133,25 @@ runs:
       shell: bash
       env:
         COVERAGEOPS_ENDPOINT: ${{ inputs.endpoint }}
+        COVEROPS_COMMAND: ${{ inputs.command }}
       run: |
         set -euo pipefail
-        npm install --global --silent "${COVERAGEOPS_ENDPOINT%/}/v1/agents/artifact/cli"
+        url="${COVERAGEOPS_ENDPOINT%/}/v1/agents/artifact/cli"
+        cli="$(mktemp -d)/coverops-cli.tgz"
+        # curl first: npm --silent tries for over a minute and then says nothing.
+        if ! code=$(curl --fail --silent --show-error --location --connect-timeout 10 --retry 4 --retry-all-errors --retry-max-time 45 --output "$cli" --write-out '%{http_code}' "$url"); then
+          # Out of reach or busy, not a wrong address: a plan is a saving, never
+          # a reason to stop a job before its tests. The next step says "run everything".
+          case "$COVEROPS_COMMAND:$code" in
+            select:000|select:408|select:429|select:5??|split:000|split:408|split:429|split:5??|upload-spool:000|upload-spool:408|upload-spool:429|upload-spool:5??)
+              echo "COVEROPS_AWAY=true" >> "$GITHUB_ENV"
+              exit 0
+              ;;
+          esac
+          echo "::error title=CoverOps could not be reached::The CoverOps CLI could not be downloaded from $url. Check the endpoint input, and that this runner can open an HTTPS connection to it."
+          exit 2
+        fi
+        npm install --global --silent "$cli"
         command -v coverageops >/dev/null
 
     - id: run
@@ -166,6 +182,20 @@ runs:
         GITHUB_TOKEN: ${{ github.token }}
       run: |
         set -uo pipefail
+        # An answer from the CLI, kept in $answer. When CoverOps is away the job
+        # goes on with nothing skipped; a wrong token or input still stops it.
+        ask() {
+          local said="${RUNNER_TEMP:-/tmp}/coverops-stderr.txt" status=0
+          if [ "${COVEROPS_AWAY:-}" != "true" ]; then
+            answer=$("$@" 2> "$said") || status=$?
+            cat "$said" >&2
+            [ "$status" -eq 0 ] && return 0
+            grep -qE 'could not (reach|read the answer from) |API returned (402|408|429|5[0-9][0-9])' "$said" || exit "$status"
+          fi
+          echo "COVEROPS_AWAY=" >> "$GITHUB_ENV"
+          echo "::warning title=CoverOps could not be reached::$COVEROPS_COMMAND has no answer, so nothing is skipped: every test runs."
+          return 1
+        }
         # ${a[@]+"${a[@]}"}: an empty array under set -u, on every bash (macOS ships 3.2).
         extra=()
         [ -n "$COVEROPS_ARGS" ] && read -r -a extra <<< "$COVEROPS_ARGS"
@@ -175,7 +205,11 @@ runs:
             [ -n "$COVEROPS_IGNORE" ] && ignore=(--ignore "$COVEROPS_IGNORE")
             observe=()
             [ "$COVEROPS_OBSERVE" = "true" ] && observe=(--observe)
-            answer=$(coverageops select --base "$COVERAGEOPS_BASE" --format json ${ignore[@]+"${ignore[@]}"} ${observe[@]+"${observe[@]}"} ${extra[@]+"${extra[@]}"}) || exit $?
+            if ! ask coverageops select --base "$COVERAGEOPS_BASE" --format json ${ignore[@]+"${ignore[@]}"} ${observe[@]+"${observe[@]}"} ${extra[@]+"${extra[@]}"}; then
+              echo "mode=all" >> "$GITHUB_OUTPUT"
+              echo "skip=" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
             mode=$(node -e 'process.stdout.write(JSON.parse(require("fs").readFileSync(0,"utf8")).mode)' <<< "$answer")
             # Observation acts on nothing: an empty skip list, whatever the answer.
             [ "$COVEROPS_OBSERVE" = "true" ] && mode=observe
@@ -246,7 +280,13 @@ runs:
             [ -n "$COVEROPS_TOOL" ] && what+=(--tool "$COVEROPS_TOOL")
             [ -n "$COVEROPS_BY" ] && what+=(--by "$COVEROPS_BY")
             # The plan is the run's (GITHUB_RUN_ID), so every job of the matrix reads the same one.
-            plan=$(coverageops split --shards "${COVEROPS_SHARDS:?split needs shards}" --index "${COVEROPS_INDEX:?split needs index}" --format json ${what[@]+"${what[@]}"} ${extra[@]+"${extra[@]}"}) || exit $?
+            if ! ask coverageops split --shards "${COVEROPS_SHARDS:?split needs shards}" --index "${COVEROPS_INDEX:?split needs index}" --format json ${what[@]+"${what[@]}"} ${extra[@]+"${extra[@]}"}; then
+              # Every job runs every test, so each reports a whole run, not a part of one.
+              echo "tests=" >> "$GITHUB_OUTPUT"
+              echo "skip=" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            plan=$answer
             # This job is one part of the run: the runner plugins finish it as
             # part i of N, and the server closes the run once all N are done.
             {
@@ -307,7 +347,7 @@ runs:
             # its retries) waits in COVERAGEOPS_SPOOL_DIR, or the runner's temp
             # dir. Sent now; a failure to send is a warning, never the job's
             # result — the tests already decided that.
-            if ! coverageops upload-spool ${extra[@]+"${extra[@]}"}; then
+            if [ "${COVEROPS_AWAY:-}" = "true" ] || ! coverageops upload-spool ${extra[@]+"${extra[@]}"}; then
               echo "::warning::CoverOps: some saved verdicts are still not delivered; they stay in the spool directory for a later upload-spool"
             fi
             ;;

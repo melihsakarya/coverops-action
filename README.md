@@ -4,8 +4,8 @@ One step for the CI questions CoverOps answers, and for closing the run:
 
 | `command` | Question | Exit |
 |---|---|---|
-| `select` | Which tests can this change not reach? | always 0; the answer is in the outputs |
-| `split` | Which tests does this matrix job run, by duration? | 0 planned; 2 misconfigured or unreachable (then run everything) |
+| `select` | Which tests can this change not reach? | 0; the answer is in the outputs, and `mode` is `all` when CoverOps cannot be reached; 2 misconfigured |
+| `split` | Which tests does this matrix job run, by duration? | 0; `tests` is empty when CoverOps cannot be reached (run everything); 2 misconfigured |
 | `verdict` | Did anything fail that is not in quarantine? | 0 green, 1 a real failure, 2 no reports |
 | `gate` | Did the tests cover the code this change touched? | 0 pass, or fail under an advisory rule; 1 a blocking rule failed; 2 misconfigured |
 | `finish` | Every test job is done: close the run. | 0 closed (or a monitoring window, left open); 2 misconfigured, unknown run or unreachable |
@@ -38,7 +38,7 @@ jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with: { fetch-depth: 0 }
 
       # pytest, JUnit 5 and TestNG select inside the runner; nothing else needed:
@@ -299,7 +299,7 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: npx playwright test --list --reporter=json | node list-tests.js > tests.txt
       - uses: melihsakarya/coverops-action@v1
         with:
