@@ -1,5 +1,5 @@
 name: CoverOps Test Selection
-description: Test selection, the quarantine-aware verdict and the changed-code gate from CoverOps, in one step.
+description: Test selection, the quarantine-aware verdict, the changed-code gate and finishing the run from CoverOps, in one step.
 author: CoverOps
 branding:
   icon: check-circle
@@ -13,7 +13,7 @@ inputs:
     description: An agent token (Agents page). Pass it from a secret.
     required: true
   command:
-    description: "select (which tests the change cannot reach), verdict (fail only on non-quarantined failures) or gate (changed-code coverage)."
+    description: "select (which tests the change cannot reach), split (this matrix job's share of the suite, by duration), verdict (fail only on non-quarantined failures), gate (changed-code coverage), finish (close the run once every test job is done) or upload-spool (send verdicts a runner plugin saved while CoverOps was unreachable; run it after the tests with if: always())."
     required: false
     default: select
   base:
@@ -33,7 +33,15 @@ inputs:
     required: false
     default: ""
   target:
-    description: "select: a budget as a share of the safe selection's own test time, e.g. 60%."
+    description: "select: a target. time:15m (at most that much test time), percent-time:40 (at most 40% of the whole suite's measured time), confidence:90 (the smallest risk-ranked cut that kept 90% of the project's failing observed runs red; until 10 such runs exist, only the evidence floor runs), or 60% (of the safe selection's own time). Deferred tests are skipped with their reason; never one without a footprint, never the floor that reaches every changed line unless allow-below-floor is true."
+    required: false
+    default: ""
+  allow-below-floor:
+    description: "select: true lets a target defer tests of the evidence floor too (tests that reach changed lines no other kept test reaches). Default false: the floor always runs."
+    required: false
+    default: "false"
+  granularity:
+    description: "select: file or line, overriding the project's setting. file runs a test that ran any line of a changed file; line only one that ran a changed line, reading every file whose lines cannot be mapped exactly (another revision, new or deleted code, renames, a merge in the history…) by file. Empty: the project's setting (file unless changed on the Test selection page)."
     required: false
     default: ""
   junit:
@@ -44,6 +52,38 @@ inputs:
     description: "gate: also write the verdict, the untested changed lines and why any test failed as one pull request comment (needs pull-requests: write)."
     required: false
     default: "false"
+  service:
+    description: "gate: the service this build is for, so a rule scoped to it applies (the agents' COVERAGEOPS_SERVICE name). Branch and commit are read from the workflow."
+    required: false
+    default: ""
+  suite:
+    description: "gate: the test plan this build ran, so a rule scoped to it applies."
+    required: false
+    default: ""
+  status:
+    description: "finish: passed, failed or aborted. It can only make the outcome the verdicts give worse, e.g. aborted when the workflow was cancelled."
+    required: false
+    default: ""
+  shards:
+    description: "split: how many jobs share the suite, e.g. the matrix's strategy.job-total."
+    required: false
+    default: ""
+  index:
+    description: "split: this job's shard, counted from 1, e.g. a matrix value 1..N."
+    required: false
+    default: ""
+  tests-file:
+    description: "split: the runner's own test list, one suite::name per line (every test lands in exactly one shard). Without it, give tool: the tests CoverOps saw that runner report are split, and a newer test runs in every job."
+    required: false
+    default: ""
+  tool:
+    description: "split: without tests-file, the runner whose known tests are split (playwright, jest, vitest, pytest, junit…)."
+    required: false
+    default: ""
+  by:
+    description: "split: test (default) or suite — keep each test file in one job."
+    required: false
+    default: ""
   args:
     description: Any further flags for the command, e.g. --min-changed 80 for gate.
     required: false
@@ -56,6 +96,12 @@ outputs:
   mode:
     description: "select: subset, all when the whole suite must run, or observe (recorded only; run everything)."
     value: ${{ steps.run.outputs.mode }}
+  repeat-file:
+    description: "select: a file of the new and changed tests the project repeats to catch flakiness early (Flaky → Early flake detection), one \"N<TAB>suite::name\" per line; empty when nothing is repeated. Also exported as COVERAGEOPS_REPEAT_FILE for later steps, which the Playwright and Vitest integrations read."
+    value: ${{ steps.run.outputs.repeat-file }}
+  tests:
+    description: "split: this job's tests, one per line. Empty when the plan could not be made (run everything)."
+    value: ${{ steps.run.outputs.tests }}
 
 runs:
   using: composite
@@ -63,6 +109,8 @@ runs:
     # Inputs reach the scripts as environment variables, never pasted into
     # the script text, so a value cannot become a command.
     - name: Fetch the base branch
+      # finish and split read no history, and a finish job may have no checkout at all.
+      if: inputs.command != 'finish' && inputs.command != 'split' && inputs.command != 'upload-spool'
       shell: bash
       env:
         COVEROPS_BASE_INPUT: ${{ inputs.base }}
@@ -102,8 +150,18 @@ runs:
         COVEROPS_ARGS: ${{ inputs.args }}
         COVEROPS_COMMENT: ${{ inputs.comment }}
         COVEROPS_OBSERVE: ${{ inputs.observe }}
+        COVEROPS_SERVICE: ${{ inputs.service }}
+        COVEROPS_SUITE: ${{ inputs.suite }}
+        COVEROPS_STATUS: ${{ inputs.status }}
+        COVEROPS_SHARDS: ${{ inputs.shards }}
+        COVEROPS_INDEX: ${{ inputs.index }}
+        COVEROPS_TESTS_FILE: ${{ inputs.tests-file }}
+        COVEROPS_TOOL: ${{ inputs.tool }}
+        COVEROPS_BY: ${{ inputs.by }}
         COVERAGEOPS_SELECT_TIME: ${{ inputs.time }}
         COVERAGEOPS_SELECT_TARGET: ${{ inputs.target }}
+        COVERAGEOPS_SELECT_ALLOW_BELOW_FLOOR: ${{ inputs.allow-below-floor }}
+        COVERAGEOPS_SELECT_GRANULARITY: ${{ inputs.granularity }}
         # The workflow's own token: commit status and the pull request comment.
         GITHUB_TOKEN: ${{ github.token }}
       run: |
@@ -127,6 +185,18 @@ runs:
               [ "$mode" = "subset" ] && node -e 'for (const t of JSON.parse(require("fs").readFileSync(0,"utf8")).skip) console.log(t.selector)' <<< "$answer"
               echo "COVEROPS_EOF"
             } >> "$GITHUB_OUTPUT"
+            # Early flake detection: the tests to run N times, for the runner
+            # plugins of later steps; written (maybe empty) on every answer.
+            repeatfile="${RUNNER_TEMP:-/tmp}/coverops-repeat.txt"
+            node -e '
+              const r = JSON.parse(require("fs").readFileSync(0, "utf8"));
+              const seen = new Set();
+              for (const t of [...(r.run || []), ...(r.skip || [])]) {
+                if (Number.isInteger(t.repeat) && t.repeat >= 2 && !seen.has(t.selector)) { seen.add(t.selector); console.log(t.repeat + "\t" + t.selector); }
+              }
+            ' <<< "$answer" > "$repeatfile"
+            echo "COVERAGEOPS_REPEAT_FILE=$repeatfile" >> "$GITHUB_ENV"
+            echo "repeat-file=$repeatfile" >> "$GITHUB_OUTPUT"
             node -e '
               const r = JSON.parse(require("fs").readFileSync(0, "utf8"));
               const observe = process.env.COVEROPS_OBSERVE === "true";
@@ -139,13 +209,79 @@ runs:
               const b = r.budget;
               if (b && b.limit_ms !== null) {
                 const min = (ms) => (ms < 60000 ? Math.round(ms / 1000) + " s" : Math.round(ms / 60000) + " min");
+                const head = b.target_text ? "Target `" + b.target_text + "` (" + min(b.limit_ms) + ")" : "Budget " + min(b.limit_ms);
+                const c = b.confidence;
                 lines.push(b.applied
-                  ? "Budget " + min(b.limit_ms) + ": runs " + min(b.used_ms) + " of the " + min(b.safe_ms) + " the safe selection needs; " + b.deferred + " impacted tests deferred, every changed line still reached." + (b.exceeded ? " " + b.note + "." : "")
-                  : "Budget " + min(b.limit_ms) + " not applied: " + b.note + ".");
+                  ? head + ": runs " + min(b.used_ms) + " of the " + min(b.safe_ms) + " the safe selection needs; " + b.deferred + " impacted tests deferred" +
+                    (b.below_floor ? ", " + b.below_floor + " of them from the evidence floor (allow-below-floor)." : ", every changed line still reached.") +
+                    (c && !c.fallback && c.cut !== null ? " The first " + Math.round(c.cut * 1000) / 10 + "% of impacted test time kept " + Math.round(c.observed_catch_rate * 1000) / 10 + "% of " + c.failing_runs + " failing observed runs red." : "") +
+                    ((b.exceeded || (c && c.fallback)) && b.note ? " " + b.note + "." : "")
+                  : head + " not applied: " + b.note + ".");
+                const deferred = (r.skip || []).filter((t) => t.reason === "over_budget");
+                for (const t of deferred.slice(0, 10)) lines.push("- deferred `" + t.selector + "`" + (t.why ? ": " + t.why : ""));
+                if (deferred.length > 10) lines.push("- … " + (deferred.length - 10) + " more deferred");
+              }
+              const g = r.granularity;
+              if (g && r.mode !== "all") {
+                const min = (ms) => (ms < 60000 ? Math.round(ms / 1000) + " s" : Math.round(ms / 60000) + " min");
+                if (g.mode === "file" && g.shadow && g.shadow.would_also_skip) lines.push("Granularity file: line level would also skip " + g.shadow.would_also_skip + " tests (" + min(g.shadow.would_save_ms) + ").");
+                if (g.mode === "line") {
+                  const byFile = g.files.filter((f) => f.mode === "file");
+                  lines.push("Granularity line: " + (g.files.length - byFile.length) + " files read by line, " + byFile.length + " by file" + (byFile.length ? " (" + [...new Set(byFile.map((f) => f.reason))].join(", ") + ")" : "") + ".");
+                }
+              }
+              const rp = r.repeat;
+              if (rp && rp.enabled) {
+                lines.push(rp.tests
+                  ? "Early flake detection: " + rp.tests + " new or changed tests run " + rp.count + "× in this job." + (rp.skipped ? " " + rp.skipped.detail + "." : "")
+                  : "Early flake detection: nothing repeated" + (rp.skipped ? " — " + rp.skipped.detail : "") + ".");
               }
               if (observe) lines.push("Observation only: every test runs, and the answer is measured against this run on the Test selection page.");
               require("fs").appendFileSync(process.env.GITHUB_STEP_SUMMARY, lines.join("\n") + "\n");
             ' <<< "$answer"
+            ;;
+          split)
+            what=()
+            [ -n "$COVEROPS_TESTS_FILE" ] && what+=(--from-file "$COVEROPS_TESTS_FILE")
+            [ -n "$COVEROPS_TOOL" ] && what+=(--tool "$COVEROPS_TOOL")
+            [ -n "$COVEROPS_BY" ] && what+=(--by "$COVEROPS_BY")
+            # The plan is the run's (GITHUB_RUN_ID), so every job of the matrix reads the same one.
+            plan=$(coverageops split --shards "${COVEROPS_SHARDS:?split needs shards}" --index "${COVEROPS_INDEX:?split needs index}" --format json ${what[@]+"${what[@]}"} ${extra[@]+"${extra[@]}"}) || exit $?
+            # This job is one part of the run: the runner plugins finish it as
+            # part i of N, and the server closes the run once all N are done.
+            {
+              echo "COVERAGEOPS_RUN_PART=$COVEROPS_INDEX/$COVEROPS_SHARDS"
+              echo "COVERAGEOPS_RUN_PARTS=$COVEROPS_SHARDS"
+            } >> "$GITHUB_ENV"
+            # The other jobs' tests become this job's skip list (with a
+            # selection's, when an earlier step set one), for the runner plugins.
+            skipfile="${RUNNER_TEMP:-/tmp}/coverops-split-skip.txt"
+            node -e '
+              const plan = JSON.parse(require("fs").readFileSync(0, "utf8"));
+              for (const b of plan.bins) if (b.index !== plan.index) for (const t of b.tests) console.log(t);
+            ' <<< "$plan" > "$skipfile"
+            if [ -n "${COVERAGEOPS_SKIP_FILE:-}" ] && [ -f "$COVERAGEOPS_SKIP_FILE" ]; then
+              cat "$COVERAGEOPS_SKIP_FILE" >> "$skipfile"
+            fi
+            echo "COVERAGEOPS_SKIP_FILE=$skipfile" >> "$GITHUB_ENV"
+            {
+              echo "tests<<COVEROPS_EOF"
+              node -e 'console.log(JSON.parse(require("fs").readFileSync(0,"utf8")).tests_here.join("\n"))' <<< "$plan"
+              echo "COVEROPS_EOF"
+              echo "skip<<COVEROPS_EOF"
+              cat "$skipfile"
+              echo "COVEROPS_EOF"
+            } >> "$GITHUB_OUTPUT"
+            node -e '
+              const p = JSON.parse(require("fs").readFileSync(0, "utf8"));
+              const min = (ms) => (ms < 60000 ? Math.round(ms / 1000) + " s" : Math.round(ms / 60000) + " min");
+              const mine = p.bins.find((b) => b.index === p.index);
+              const times = p.bins.map((b) => b.duration_ms);
+              require("fs").appendFileSync(process.env.GITHUB_STEP_SUMMARY,
+                "**CoverOps split:** job " + p.index + "/" + p.shards + " runs " + (mine ? mine.count : 0) + " of " + p.tests + " " + (p.by === "suite" ? "suites" : "tests") +
+                " (~" + min(mine ? mine.duration_ms : 0) + "; jobs " + min(Math.min(...times)) + "–" + min(Math.max(...times)) + ")" +
+                (p.unmeasured ? ", " + p.unmeasured + " never measured" : "") + ".\n");
+            ' <<< "$plan"
             ;;
           verdict)
             coverageops verdict --junit "${COVEROPS_JUNIT:?verdict needs the junit input}" ${extra[@]+"${extra[@]}"}
@@ -153,10 +289,30 @@ runs:
           gate)
             comment=()
             [ "$COVEROPS_COMMENT" = "true" ] && comment=(--comment)
-            coverageops gate --base "$COVERAGEOPS_BASE" ${comment[@]+"${comment[@]}"} ${extra[@]+"${extra[@]}"}
+            # Flags only when given, so a job-level COVERAGEOPS_SERVICE still counts.
+            scope=()
+            [ -n "$COVEROPS_SERVICE" ] && scope+=(--service "$COVEROPS_SERVICE")
+            [ -n "$COVEROPS_SUITE" ] && scope+=(--suite "$COVEROPS_SUITE")
+            # 0 also for a failure under an advisory rule; 1 only when a blocking rule failed.
+            coverageops gate --base "$COVERAGEOPS_BASE" ${comment[@]+"${comment[@]}"} ${scope[@]+"${scope[@]}"} ${extra[@]+"${extra[@]}"}
+            ;;
+          finish)
+            # The run key is the workflow's GITHUB_RUN_ID, as the runners and agents use it.
+            status=()
+            [ -n "$COVEROPS_STATUS" ] && status=(--status "$COVEROPS_STATUS")
+            coverageops run finish ${status[@]+"${status[@]}"} ${extra[@]+"${extra[@]}"}
+            ;;
+          upload-spool)
+            # What a runner plugin could not deliver (CoverOps down or busy past
+            # its retries) waits in COVERAGEOPS_SPOOL_DIR, or the runner's temp
+            # dir. Sent now; a failure to send is a warning, never the job's
+            # result — the tests already decided that.
+            if ! coverageops upload-spool ${extra[@]+"${extra[@]}"}; then
+              echo "::warning::CoverOps: some saved verdicts are still not delivered; they stay in the spool directory for a later upload-spool"
+            fi
             ;;
           *)
-            echo "Unknown command: $COVEROPS_COMMAND (select, verdict or gate)" >&2
+            echo "Unknown command: $COVEROPS_COMMAND (select, split, verdict, gate, finish or upload-spool)" >&2
             exit 2
             ;;
         esac
